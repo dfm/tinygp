@@ -69,3 +69,23 @@ def test_dense():
     M = random.normal(size=(N, N))
     noise = tinygp.noise.Dense(value=M)
     check_noise_model(noise, M)
+
+
+def test_banded_no_off_diagonals():
+    # J == 0 is a diagonal-only banded model; addition used to fail with
+    # "need at least one array to concatenate" even though matmul worked.
+    diag = jnp.array([1.0, 2.0, 3.0])
+    noise = tinygp.noise.Banded(diag=diag, off_diags=jnp.zeros((3, 0)))
+    check_noise_model(noise, jnp.diag(diag))
+
+
+def test_banded_more_off_diagonals_than_rows():
+    # Columns beyond the matrix size are never accessed (see the ``*``
+    # entries in the Banded docstring), so they must not break addition.
+    diag = jnp.array([1.0, 2.0, 3.0])
+    off_diags = jnp.array(
+        [[0.1, 0.2, 9.0, 9.0], [0.3, 9.0, 9.0, 9.0], [9.0, 9.0, 9.0, 9.0]]
+    )
+    dense = jnp.array([[1.0, 0.1, 0.2], [0.1, 2.0, 0.3], [0.2, 0.3, 3.0]])
+    noise = tinygp.noise.Banded(diag=diag, off_diags=off_diags)
+    assert_allclose(noise + jnp.zeros((3, 3)), dense)

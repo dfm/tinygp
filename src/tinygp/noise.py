@@ -182,12 +182,17 @@ class Banded(Noise):
         sparse_idx_2 = []
         dense_idx_1 = []
         dense_idx_2 = []
-        for j in range(J):
+        # Columns at or beyond the matrix size are never accessed, and
+        # J == 0 is the diagonal-only case handled below.
+        for j in range(min(J, N)):
             sparse_idx_1.append(np.arange(N - j - 1))
             sparse_idx_2.append(np.full(N - j - 1, j, dtype=int))
             dense_idx_1.append(np.arange(0, N - j - 1))
             dense_idx_2.append(np.arange(j + 1, N))
 
+        if not sparse_idx_1:
+            empty = np.empty(0, dtype=int)
+            return (empty, empty), (empty, empty)
         return (
             (np.concatenate(sparse_idx_1), np.concatenate(sparse_idx_2)),
             (np.concatenate(dense_idx_1), np.concatenate(dense_idx_2)),
