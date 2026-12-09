@@ -245,5 +245,5 @@ class Polynomial(Kernel):
 
     def evaluate(self, X1: JAXArray, X2: JAXArray) -> JAXArray:
         return (
-            (X1 / self.scale) @ (X2 / self.scale) + jnp.square(self.sigma)
+            jnp.dot(X1 / self.scale, X2 / self.scale) + jnp.square(self.sigma)
         ) ** self.order
