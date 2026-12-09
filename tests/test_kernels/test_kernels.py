@@ -90,6 +90,17 @@ def test_dot_product(data):
     assert_allclose(kernel(x1[:, 0], x2[:, 0]), x1[:, 0][:, None] * x2[:, 0][None])
 
 
+def test_polynomial(data):
+    x1, x2 = data
+    kernel = kernels.Polynomial(order=2, scale=0.5, sigma=1.3)
+    expect = (jnp.dot(x1 / 0.5, (x2 / 0.5).T) + 1.3**2) ** 2
+    assert_allclose(kernel(x1, x2), expect)
+    # One-dimensional inputs are evaluated as scalars, as for DotProduct
+    expect = ((x1[:, 0] / 0.5)[:, None] * (x2[:, 0] / 0.5)[None] + 1.3**2) ** 2
+    assert_allclose(kernel(x1[:, 0], x2[:, 0]), expect)
+    assert_allclose(kernel(x1[:, 0]), ((x1[:, 0] / 0.5) ** 2 + 1.3**2) ** 2)
+
+
 @pytest.mark.parametrize(
     "kernel",
     [
