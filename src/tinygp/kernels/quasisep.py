@@ -23,6 +23,7 @@ __all__ = [
     "Matern52",
     "Cosine",
     "CARMA",
+    "Integrated",
 ]
 
 from abc import abstractmethod
@@ -1028,3 +1029,310 @@ def carma_acvf(arroots: JAXArray, arparam: JAXArray, maparam: JAXArray) -> JAXAr
         denom *= (root_k - arroots) * (jnp.conj(root_k) + arroots)
 
     return sigma**2 * num_left * num_right / denom
+
+
+class Integrated(Quasisep):
+    r"""A quasiseparable kernel averaged over finite exposure windows
+
+    Many measurements (e.g. any astronomical exposure) are not instantaneous
+    samples of the process :math:`f(t)`, but are instead averages over a finite
+    integration window:
+
+    .. math::
+
+        y_n = \frac{1}{\delta_n}\int_{t_n - \delta_n/2}^{t_n + \delta_n/2}
+            f(t)\,\mathrm{d}t
+
+    This kernel wraps any :class:`Quasisep` kernel describing :math:`f(t)` and
+    computes the covariance between these averaged measurements, while
+    retaining the quasiseparable structure needed by
+    :class:`tinygp.solvers.QuasisepSolver`. The implementation follows the
+    augmented state space model from `Rubenzahl, Hattori, et al. (2026)
+    <https://arxiv.org/abs/2601.02527>`_ (as implemented in `smolgp
+    <https://github.com/smolgp-dev/smolgp>`_): the state of the base process
+    :math:`\mathbf{x}` is augmented with an integral state :math:`z` with
+    :math:`\mathrm{d}z/\mathrm{d}t = \mathbf{h}\,\mathbf{x}`, which is reset at
+    the start of every exposure. The augmented state is evaluated at the end of
+    each exposure, where :math:`z_n` is exactly the integral over exposure
+    :math:`n`. The required integrals of the base transition matrix are
+    computed using the matrix exponential of an augmented design matrix (Van
+    Loan's method), so this works with any base kernel, including sums and
+    products.
+
+    The input coordinates must be a tuple ``(t, delta)`` where ``t`` gives the
+    exposure midpoints and ``delta`` the exposure lengths. A ``delta`` of zero
+    is an instantaneous measurement, and passing a plain array for the
+    coordinates is equivalent to ``delta = 0``. For example:
+
+    .. code-block:: python
+
+        kernel = quasisep.Integrated(quasisep.SHO(omega=1.0, quality=5.0))
+        gp = GaussianProcess(kernel, (t, texp), diag=yerr**2)
+        # Instantaneous predictions use zero length exposures
+        mu = gp.predict(y, (t_test, jnp.zeros_like(t_test)))
+
+    .. note::
+
+        The quasiseparable representation requires that the exposures in the
+        training data do not overlap, and the inputs must be sorted. Pairwise
+        kernel evaluations (``kernel(X1, X2)``) are exact for any exposures,
+        including overlapping ones, and predictions are supported at
+        instantaneous (``delta = 0``) test points anywhere, including within
+        an exposure, or at finite exposure test points that don't overlap the
+        training exposures. Overlapping exposures, like simultaneous
+        observations from multiple instruments, require extra integral states
+        and resets between observations, which is supported by `smolgp
+        <https://github.com/smolgp-dev/smolgp>`_.
+
+    .. note::
+
+        Sums and scalar products of ``Integrated`` kernels are pushed into
+        the base kernel (e.g. ``2.0 * Integrated(k1) + Integrated(k2)``
+        becomes ``Integrated(2.0 * k1 + k2)``), since the integral is linear.
+        Other combinations are not supported. This kernel can't be used with
+        the :class:`tinygp.solvers.KalmanSolver`.
+
+    Args:
+        kernel: The base :class:`Quasisep` kernel describing the instantaneous
+            process. Its observation model must not depend on the input
+            coordinates.
+    """
+
+    kernel: Quasisep
+
+    @staticmethod
+    def _unpack(X: Any) -> tuple[JAXArray, JAXArray]:
+        if isinstance(X, (tuple, list)):
+            t, delta = X[0], X[1]
+            return jnp.asarray(t), jnp.asarray(delta, dtype=jnp.result_type(t))
+        t = jnp.asarray(X)
+        return t, jnp.zeros_like(t)
+
+    def coord_to_sortable(self, X: JAXArray) -> JAXArray:
+        """Exposures are ordered by their end times"""
+        t, delta = self._unpack(X)
+        return t + 0.5 * delta
+
+    def _base(self) -> tuple[JAXArray, JAXArray, JAXArray]:
+        F = ensure_dense(self.kernel.design_matrix())
+        Pinf = ensure_dense(self.kernel.stationary_covariance())
+        h = self.kernel.observation_model(jnp.zeros(()))
+        return F, Pinf, h
+
+    def _phi(self, dt: JAXArray) -> JAXArray:
+        """The base transition matrix (in the mean propagation convention)"""
+        dt = jnp.asarray(dt)
+        return ensure_dense(self.kernel.transition_matrix(jnp.zeros_like(dt), dt)).T
+
+    def _integrated_phi(self, dt: JAXArray) -> tuple[JAXArray, JAXArray]:
+        r"""The first and second integrals of the transition matrix
+
+        These are :math:`\int_0^\tau \Phi(s)\,\mathrm{d}s` and
+        :math:`\int_0^\tau\int_0^u \Phi(s)\,\mathrm{d}s\,\mathrm{d}u`, computed
+        from the matrix exponential of an augmented design matrix.
+        """
+        F = ensure_dense(self.kernel.design_matrix())
+        d = F.shape[0]
+        eye = jnp.eye(d, dtype=F.dtype)
+        zero = jnp.zeros_like(eye)
+        M = jnp.block([[F, eye, zero], [zero, zero, eye], [zero, zero, zero]])
+        E = jax.scipy.linalg.expm(M * dt)
+        return E[:d, d : 2 * d], E[:d, 2 * d :]
+
+    def _kernel_integrals(self, tau: JAXArray) -> tuple[JAXArray, JAXArray]:
+        r"""The first and second integrals of the base kernel from 0 to ``|tau|``
+
+        Returns :math:`G'(\tau)` and :math:`G(\tau)`, where :math:`G` is the
+        even function with :math:`G'' = k` and :math:`G(0) = G'(0) = 0`.
+        """
+        _, Pinf, h = self._base()
+        Phi1, Phi2 = self._integrated_phi(jnp.abs(tau))
+        Ph = Pinf @ h
+        return jnp.sign(tau) * (h @ Phi1 @ Ph), h @ Phi2 @ Ph
+
+    def _left(self, delta: JAXArray) -> JAXArray:
+        """The vector ``r`` where ``y = r @ x(start) + (independent noise)``"""
+        _, _, h = self._base()
+        Phi1, _ = self._integrated_phi(delta)
+        return jnp.where(delta > 0, h @ Phi1 / _safe(delta), h)
+
+    def _right(self, delta: JAXArray) -> JAXArray:
+        """The cross covariance between the base state at the end and ``y``"""
+        _, Pinf, h = self._base()
+        Phi1, _ = self._integrated_phi(delta)
+        return jnp.where(delta > 0, Phi1 @ Pinf @ h / _safe(delta), Pinf @ h)
+
+    def state_covariance(self, X: JAXArray) -> JAXArray:
+        """The prior covariance of the augmented state at the end of an exposure"""
+        _, delta = self._unpack(X)
+        _, Pinf, h = self._base()
+        Phi1, Phi2 = self._integrated_phi(delta)
+        C = Phi1 @ Pinf @ h
+        V = 2 * h @ Phi2 @ Pinf @ h
+        return jnp.block([[Pinf, C[:, None]], [C[None, :], V[None, None]]])
+
+    def design_matrix(self) -> JAXArray:
+        F, _, h = self._base()
+        d = F.shape[0]
+        return jnp.block([[F, jnp.zeros((d, 1))], [h[None, :], jnp.zeros((1, 1))]])
+
+    def stationary_covariance(self) -> JAXArray:
+        """The augmented state covariance at the end of a zero length exposure
+
+        The augmented process is not stationary because the integral state is
+        reset at the start of each exposure, so see :func:`state_covariance`
+        for the coordinate-dependent version used in the calculations.
+        """
+        return self.state_covariance(jnp.zeros(()))
+
+    def observation_model(self, X: JAXArray) -> JAXArray:
+        _, delta = self._unpack(X)
+        _, _, h = self._base()
+        h_inst = jnp.append(h, 0.0)
+        h_int = jnp.zeros_like(h_inst).at[-1].set(1 / _safe(delta))
+        return jnp.where(delta > 0, h_int, h_inst)
+
+    def transition_matrix(self, X1: JAXArray, X2: JAXArray) -> JAXArray:
+        t1, delta1 = self._unpack(X1)
+        t2, delta2 = self._unpack(X2)
+        end1 = t1 + 0.5 * delta1
+        end2 = t2 + 0.5 * delta2
+        start2 = t2 - 0.5 * delta2
+
+        # Between the end of exposure 1 and the start of exposure 2, the base
+        # state evolves freely; the integral state is then reset and accumulates
+        # over exposure 2. The time differences are clipped at zero to avoid
+        # overflow for invalid (overlapping) inputs.
+        Phi = self._phi(jnp.maximum(end2 - end1, 0))
+        Phi_gap = self._phi(jnp.maximum(start2 - end1, 0))
+        Phi1, _ = self._integrated_phi(delta2)
+        _, _, h = self._base()
+        d = Phi.shape[0]
+        A = jnp.block(
+            [
+                [Phi, jnp.zeros((d, 1))],
+                [(h @ Phi1 @ Phi_gap)[None, :], jnp.zeros((1, 1))],
+            ]
+        )
+        return A.T
+
+    def _cross_state(self, Xk: JAXArray, X: JAXArray) -> JAXArray:
+        """The covariance between the augmented state at Xk and the data at X
+
+        This assumes that ``X`` ends before ``Xk``, but they may overlap.
+        """
+        tk, deltak = self._unpack(Xk)
+        t, delta = self._unpack(X)
+        dt = jnp.maximum((tk + 0.5 * deltak) - (t + 0.5 * delta), 0)
+        cx = self._phi(dt) @ self._right(delta)
+        cz = deltak * self.evaluate(Xk, X)
+        return jnp.append(cx, cz)
+
+    def to_symm_qsm(self, X: JAXArray) -> SymmQSM:
+        a = jax.vmap(self.transition_matrix)(
+            jax.tree_util.tree_map(lambda y: jnp.append(y[0], y[:-1]), X), X
+        )
+        a = _matrix_transpose(a)
+        h = jax.vmap(self.observation_model)(X)
+        P = jax.vmap(self.state_covariance)(X)
+        q = jax.vmap(jnp.dot)(P, h)
+        d = jax.vmap(self.evaluate_diag)(X)
+        p = jax.vmap(jnp.dot)(h, a)
+        return SymmQSM(diag=DiagQSM(d=d), lower=StrictLowerTriQSM(p=p, q=q, a=a))
+
+    def to_general_qsm(self, X1: JAXArray, X2: JAXArray) -> GeneralQSM:
+        sortable = jax.vmap(self.coord_to_sortable)
+        idx = jnp.searchsorted(sortable(X2), sortable(X1), side="right") - 1
+
+        Xs = jax.tree_util.tree_map(lambda x: jnp.append(x[0], x[:-1]), X2)
+        a = _matrix_transpose(jax.vmap(self.transition_matrix)(Xs, X2))
+        h1 = jax.vmap(self.observation_model)(X1)
+        h2 = jax.vmap(self.observation_model)(X2)
+        P2 = jax.vmap(self.state_covariance)(X2)
+
+        ql = jax.vmap(jnp.dot)(P2, h2)
+        pu = h2
+
+        # For the lower triangle, the test point starts after the end of the
+        # previous training exposure, so we can propagate the state forward.
+        i = jnp.clip(idx, 0, ql.shape[0] - 1)
+        Xi = jax.tree_util.tree_map(lambda x: jnp.asarray(x)[i], X2)
+        transition = jax.vmap(self.transition_matrix)(Xi, X1)
+        pl = jax.vmap(lambda x, y: x @ y.T)(h1, transition)
+
+        # For the upper triangle, the test point might overlap the next training
+        # exposure so we explicitly compute the cross covariance.
+        i = jnp.clip(idx + 1, 0, pu.shape[0] - 1)
+        Xi = jax.tree_util.tree_map(lambda x: jnp.asarray(x)[i], X2)
+        qu = jax.vmap(self._cross_state)(Xi, X1)
+
+        return GeneralQSM(pl=pl, ql=ql, pu=pu, qu=qu, a=a, idx=idx)
+
+    def evaluate(self, X1: JAXArray, X2: JAXArray) -> JAXArray:
+        """The exact covariance between two (possibly overlapping) exposures"""
+        t1, delta1 = self._unpack(X1)
+        t2, delta2 = self._unpack(X2)
+
+        # Order the exposures by their end times; the kernel is symmetric
+        swap = t2 + 0.5 * delta2 < t1 + 0.5 * delta1
+        t1, t2 = jnp.where(swap, t2, t1), jnp.where(swap, t1, t2)
+        delta1, delta2 = jnp.where(swap, delta2, delta1), jnp.where(
+            swap, delta1, delta2
+        )
+        start1, end1 = t1 - 0.5 * delta1, t1 + 0.5 * delta1
+        start2, end2 = t2 - 0.5 * delta2, t2 + 0.5 * delta2
+        gap = start2 - end1
+
+        # When the exposures don't overlap, the state space representation gives
+        # a numerically stable expression
+        separate = (
+            self._left(delta2) @ self._phi(jnp.maximum(gap, 0)) @ self._right(delta1)
+        )
+
+        # Otherwise, we use the double integral of the base kernel:
+        #   int_a1^b1 int_a2^b2 k(s - s') ds' ds
+        #       = G(b1 - a2) - G(b1 - b2) - G(a1 - a2) + G(a1 - b2)
+        # and its limits when one of the exposures is instantaneous.
+        taus = jnp.stack([end1 - start2, end1 - end2, start1 - start2, start1 - end2])
+        dG, G = jax.vmap(self._kernel_integrals)(taus)
+        both = (G[0] - G[1] - G[2] + G[3]) / _safe(delta1 * delta2)
+        only2 = (dG[2] - dG[3]) / _safe(delta2)  # t1 == start1 == end1
+        only1 = (dG[0] - dG[2]) / _safe(delta1)  # t2 == start2 == end2
+        overlap = jnp.where(
+            delta1 > 0,
+            jnp.where(delta2 > 0, both, only1),
+            jnp.where(delta2 > 0, only2, 0),
+        )
+
+        return jnp.where(gap >= 0, separate, overlap)
+
+    def evaluate_diag(self, X: JAXArray) -> JAXArray:
+        _, delta = self._unpack(X)
+        _, Pinf, h = self._base()
+        _, G = self._kernel_integrals(delta)
+        return jnp.where(delta > 0, 2 * G / _safe(jnp.square(delta)), h @ Pinf @ h)
+
+    def __add__(self, other: Kernel | JAXArray) -> Kernel:
+        if not isinstance(other, Integrated):
+            raise ValueError(
+                "Integrated kernels can only be added to other Integrated kernels"
+            )
+        return Integrated(self.kernel + other.kernel)
+
+    def __radd__(self, other: Any) -> Kernel:
+        if other == 0:
+            return self
+        return self.__add__(other)
+
+    def __mul__(self, other: Kernel | JAXArray) -> Kernel:
+        if isinstance(other, Kernel) or jnp.ndim(other) != 0:
+            raise ValueError("Integrated kernels can only be multiplied by scalars")
+        return Integrated(other * self.kernel)
+
+    def __rmul__(self, other: Any) -> Kernel:
+        return self.__mul__(other)
+
+
+def _safe(x: JAXArray) -> JAXArray:
+    """Replace zeros with ones to avoid NaNs in unused branches of jnp.where"""
+    return jnp.where(x == 0, 1, x)

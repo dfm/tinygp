@@ -22,3 +22,4 @@ kernels.quasisep package
    Matern52
    Cosine
    CARMA
+   Integrated
