@@ -63,6 +63,11 @@ class Quasisep(Kernel):
     differential equations, and so far it seems like a good way to specify these
     models, but these details are subject to change in future versions of
     ``tinygp``.
+
+    For processes where the prior covariance of the state isn't the same at
+    every coordinate, subclasses can override :func:`Quasisep.state_covariance`
+    (and, if needed, :func:`Quasisep.state_observation_covariance`), and then
+    ``q = h.T @ P(X)`` is used in place of ``Pinf``.
     """
 
     @abstractmethod
@@ -100,19 +105,41 @@ class Quasisep(Kernel):
         """
         return X
 
+    def state_covariance(self, X: JAXArray) -> JAXArray:
+        """The prior covariance of the state at the coordinate ``X``
+
+        By default, this is :func:`Quasisep.stationary_covariance`, but it can
+        be overridden for processes where the state isn't stationary (see
+        :class:`Integrated` for an example).
+        """
+        del X
+        return self.stationary_covariance()
+
+    def state_observation_covariance(self, X_state: JAXArray, X: JAXArray) -> JAXArray:
+        """The covariance between the state at ``X_state`` and the process at ``X``
+
+        This is used for the upper generators of the rectangular quasiseparable
+        matrices needed for prediction, and it can assume that ``X`` does not
+        sort after ``X_state``. By default, the state at ``X`` is propagated
+        forward to ``X_state``, but this can be overridden for processes where
+        the observation at ``X`` isn't conditionally independent of the state at
+        ``X_state`` given the state at ``X``.
+        """
+        h = self.observation_model(X)
+        return h @ self.state_covariance(X) @ self.transition_matrix(X, X_state)
+
     def to_symm_qsm(self, X: JAXArray) -> SymmQSM:
         """The symmetric quasiseparable representation of this kernel"""
-        Pinf = self.stationary_covariance()
         a = jax.vmap(self.transition_matrix)(
             jax.tree_util.tree_map(lambda y: jnp.append(y[0], y[:-1]), X), X
         )
         h = jax.vmap(self.observation_model)(X)
-        hP = h @ Pinf
+        hP = jax.vmap(lambda h, x: h @ self.state_covariance(x))(h, X)
         d = jnp.sum(hP * h, axis=1)
         a = _matrix_transpose(a)
         p = jax.vmap(lambda x, y: x @ y)(h, a)
-        # Pinf is a covariance matrix, so it is symmetric and hP is also the
-        # right generator required by the forward-oriented representation.
+        # The state covariance is symmetric so hP is also the right generator
+        # required by the forward-oriented representation.
         q = hP
         return SymmQSM(diag=DiagQSM(d=d), lower=StrictLowerTriQSM(p=p, q=q, a=a))
 
@@ -122,15 +149,13 @@ class Quasisep(Kernel):
         idx = jnp.searchsorted(sortable(X2), sortable(X1), side="right") - 1
 
         Xs = jax.tree_util.tree_map(lambda x: jnp.append(x[0], x[:-1]), X2)
-        Pinf = self.stationary_covariance()
         a_adjoint = jax.vmap(self.transition_matrix)(Xs, X2)
         a = _matrix_transpose(a_adjoint)
         h1 = jax.vmap(self.observation_model)(X1)
         h2 = jax.vmap(self.observation_model)(X2)
 
-        ql = h2 @ Pinf.T
+        ql = jax.vmap(lambda h, x: h @ self.state_covariance(x))(h2, X2)
         pl = h1
-        qu = h1 @ Pinf
         pu = h2
 
         i = jnp.clip(idx, 0, ql.shape[0] - 1)
@@ -140,8 +165,7 @@ class Quasisep(Kernel):
 
         i = jnp.clip(idx + 1, 0, pu.shape[0] - 1)
         Xi = jax.tree_util.tree_map(lambda x: jnp.asarray(x)[i], X2)
-        transition = jax.vmap(self.transition_matrix)(X1, Xi)
-        qu = jax.vmap(lambda x, y: x @ y)(qu, transition)
+        qu = jax.vmap(self.state_observation_covariance)(Xi, X1)
 
         return GeneralQSM(pl=pl, ql=ql, pu=pu, qu=qu, a=a, idx=idx)
 
@@ -201,19 +225,18 @@ class Quasisep(Kernel):
 
     def evaluate(self, X1: JAXArray, X2: JAXArray) -> JAXArray:
         """The kernel evaluated via the quasiseparable representation"""
-        Pinf = self.stationary_covariance()
         h1 = self.observation_model(X1)
         h2 = self.observation_model(X2)
         return jnp.where(
             self.coord_to_sortable(X1) < self.coord_to_sortable(X2),
-            h2 @ self.transition_matrix(X1, X2).T @ Pinf @ h1,
-            h1 @ self.transition_matrix(X2, X1).T @ Pinf @ h2,
+            h2 @ self.transition_matrix(X1, X2).T @ self.state_covariance(X1) @ h1,
+            h1 @ self.transition_matrix(X2, X1).T @ self.state_covariance(X2) @ h2,
         )
 
     def evaluate_diag(self, X: JAXArray) -> JAXArray:
         """For quasiseparable kernels, the variance is simple to compute"""
         h = self.observation_model(X)
-        return h @ self.stationary_covariance() @ h
+        return h @ self.state_covariance(X) @ h
 
 
 class Wrapper(Quasisep):
@@ -281,6 +304,12 @@ class Sum(Quasisep):
             self.kernel2.stationary_covariance(),
         )
 
+    def state_covariance(self, X: JAXArray) -> JAXArray:
+        return self._block_or_dense(
+            self.kernel1.state_covariance(X),
+            self.kernel2.state_covariance(X),
+        )
+
     def observation_model(self, X: JAXArray) -> JAXArray:
         return jnp.concatenate(
             (
@@ -319,6 +348,12 @@ class Product(Quasisep):
             self.kernel2.stationary_covariance(),
         )
 
+    def state_covariance(self, X: JAXArray) -> JAXArray:
+        return _prod_helper(
+            self.kernel1.state_covariance(X),
+            self.kernel2.state_covariance(X),
+        )
+
     def observation_model(self, X: JAXArray) -> JAXArray:
         return _prod_helper(
             self.kernel1.observation_model(X),
@@ -339,6 +374,9 @@ class Scale(Wrapper):
 
     def stationary_covariance(self) -> JAXArray:
         return self.scale * self.kernel.stationary_covariance()
+
+    def state_covariance(self, X: JAXArray) -> JAXArray:
+        return self.scale * self.kernel.state_covariance(X)
 
 
 class Celerite(Quasisep):
@@ -1054,7 +1092,10 @@ class Integrated(Quasisep):
     :math:`\mathrm{d}z/\mathrm{d}t = \mathbf{h}\,\mathbf{x}`, which is reset at
     the start of every exposure. The augmented state is evaluated at the end of
     each exposure, where :math:`z_n` is exactly the integral over exposure
-    :math:`n`. The required integrals of the base transition matrix are
+    :math:`n`. Since the integral state is reset, the augmented state isn't
+    stationary, so this kernel implements :func:`Quasisep.state_covariance` to
+    give the prior covariance of the augmented state as a function of the
+    exposure length. The required integrals of the base transition matrix are
     computed using the matrix exponential of an augmented design matrix (Van
     Loan's method), so this works with any base kernel, including sums and
     products.
@@ -1216,57 +1257,21 @@ class Integrated(Quasisep):
         )
         return A.T
 
-    def _cross_state(self, Xk: JAXArray, X: JAXArray) -> JAXArray:
-        """The covariance between the augmented state at Xk and the data at X
+    def state_observation_covariance(self, X_state: JAXArray, X: JAXArray) -> JAXArray:
+        """The covariance between the augmented state at ``X_state`` and data at ``X``
 
-        This assumes that ``X`` ends before ``Xk``, but they may overlap.
+        The default implementation would propagate the augmented state forward
+        from the end of the exposure ``X``, but that misses the correlation when
+        ``X`` overlaps the exposure ``X_state`` (for example, an instantaneous
+        prediction during an exposure), so we compute the covariance with the
+        integral state explicitly.
         """
-        tk, deltak = self._unpack(Xk)
+        tk, deltak = self._unpack(X_state)
         t, delta = self._unpack(X)
         dt = jnp.maximum((tk + 0.5 * deltak) - (t + 0.5 * delta), 0)
         cx = self._phi(dt) @ self._right(delta)
-        cz = deltak * self.evaluate(Xk, X)
+        cz = deltak * self.evaluate(X_state, X)
         return jnp.append(cx, cz)
-
-    def to_symm_qsm(self, X: JAXArray) -> SymmQSM:
-        a = jax.vmap(self.transition_matrix)(
-            jax.tree_util.tree_map(lambda y: jnp.append(y[0], y[:-1]), X), X
-        )
-        a = _matrix_transpose(a)
-        h = jax.vmap(self.observation_model)(X)
-        P = jax.vmap(self.state_covariance)(X)
-        q = jax.vmap(jnp.dot)(P, h)
-        d = jax.vmap(self.evaluate_diag)(X)
-        p = jax.vmap(jnp.dot)(h, a)
-        return SymmQSM(diag=DiagQSM(d=d), lower=StrictLowerTriQSM(p=p, q=q, a=a))
-
-    def to_general_qsm(self, X1: JAXArray, X2: JAXArray) -> GeneralQSM:
-        sortable = jax.vmap(self.coord_to_sortable)
-        idx = jnp.searchsorted(sortable(X2), sortable(X1), side="right") - 1
-
-        Xs = jax.tree_util.tree_map(lambda x: jnp.append(x[0], x[:-1]), X2)
-        a = _matrix_transpose(jax.vmap(self.transition_matrix)(Xs, X2))
-        h1 = jax.vmap(self.observation_model)(X1)
-        h2 = jax.vmap(self.observation_model)(X2)
-        P2 = jax.vmap(self.state_covariance)(X2)
-
-        ql = jax.vmap(jnp.dot)(P2, h2)
-        pu = h2
-
-        # For the lower triangle, the test point starts after the end of the
-        # previous training exposure, so we can propagate the state forward.
-        i = jnp.clip(idx, 0, ql.shape[0] - 1)
-        Xi = jax.tree_util.tree_map(lambda x: jnp.asarray(x)[i], X2)
-        transition = jax.vmap(self.transition_matrix)(Xi, X1)
-        pl = jax.vmap(lambda x, y: x @ y.T)(h1, transition)
-
-        # For the upper triangle, the test point might overlap the next training
-        # exposure so we explicitly compute the cross covariance.
-        i = jnp.clip(idx + 1, 0, pu.shape[0] - 1)
-        Xi = jax.tree_util.tree_map(lambda x: jnp.asarray(x)[i], X2)
-        qu = jax.vmap(self._cross_state)(Xi, X1)
-
-        return GeneralQSM(pl=pl, ql=ql, pu=pu, qu=qu, a=a, idx=idx)
 
     def evaluate(self, X1: JAXArray, X2: JAXArray) -> JAXArray:
         """The exact covariance between two (possibly overlapping) exposures"""
@@ -1305,12 +1310,6 @@ class Integrated(Quasisep):
         )
 
         return jnp.where(gap >= 0, separate, overlap)
-
-    def evaluate_diag(self, X: JAXArray) -> JAXArray:
-        _, delta = self._unpack(X)
-        _, Pinf, h = self._base()
-        _, G = self._kernel_integrals(delta)
-        return jnp.where(delta > 0, 2 * G / _safe(jnp.square(delta)), h @ Pinf @ h)
 
     def __add__(self, other: Kernel | JAXArray) -> Kernel:
         if not isinstance(other, Integrated):
