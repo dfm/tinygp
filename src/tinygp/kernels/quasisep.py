@@ -131,7 +131,7 @@ class Quasisep(Kernel):
     def to_symm_qsm(self, X: JAXArray) -> SymmQSM:
         """The symmetric quasiseparable representation of this kernel"""
         a = jax.vmap(self.transition_matrix)(
-            jax.tree_util.tree_map(lambda y: jnp.append(y[0], y[:-1]), X), X
+            jax.tree_util.tree_map(lambda y: jnp.concatenate([y[:1], y[:-1]]), X), X
         )
         h = jax.vmap(self.observation_model)(X)
         hP = jax.vmap(lambda h, x: h @ self.state_covariance(x))(h, X)
@@ -148,7 +148,7 @@ class Quasisep(Kernel):
         sortable = jax.vmap(self.coord_to_sortable)
         idx = jnp.searchsorted(sortable(X2), sortable(X1), side="right") - 1
 
-        Xs = jax.tree_util.tree_map(lambda x: jnp.append(x[0], x[:-1]), X2)
+        Xs = jax.tree_util.tree_map(lambda x: jnp.concatenate([x[:1], x[:-1]]), X2)
         a_adjoint = jax.vmap(self.transition_matrix)(Xs, X2)
         a = _matrix_transpose(a_adjoint)
         h1 = jax.vmap(self.observation_model)(X1)
@@ -1088,22 +1088,29 @@ class Integrated(Quasisep):
     augmented state space model from `Rubenzahl, Hattori, et al. (2026)
     <https://arxiv.org/abs/2601.02527>`_ (as implemented in `smolgp
     <https://github.com/smolgp-dev/smolgp>`_): the state of the base process
-    :math:`\mathbf{x}` is augmented with an integral state :math:`z` with
-    :math:`\mathrm{d}z/\mathrm{d}t = \mathbf{h}\,\mathbf{x}`, which is reset at
-    the start of every exposure. The augmented state is evaluated at the end of
-    each exposure, where :math:`z_n` is exactly the integral over exposure
-    :math:`n`. Since the integral state is reset, the augmented state isn't
-    stationary, so this kernel implements :func:`Quasisep.state_covariance` to
-    give the prior covariance of the augmented state as a function of the
-    exposure length. The required integrals of the base transition matrix are
-    computed using the matrix exponential of an augmented design matrix (Van
-    Loan's method), so this works with any base kernel, including sums and
-    products.
+    :math:`\mathbf{x}` is augmented with integral states :math:`z_k` with
+    :math:`\mathrm{d}z_k/\mathrm{d}t = \mathbf{h}\,\mathbf{x}`. The augmented
+    state is evaluated at the end of each exposure.
 
-    The input coordinates must be a tuple ``(t, delta)`` where ``t`` gives the
-    exposure midpoints and ``delta`` the exposure lengths. A ``delta`` of zero
-    is an instantaneous measurement, and passing a plain array for the
-    coordinates is equivalent to ``delta = 0``. For example:
+    To support overlapping exposures (e.g. simultaneous observations with
+    multiple instruments), the exposures are divided into ``num_lanes``
+    "lanes", where the exposures within each lane don't overlap. Each lane has
+    its own integral state, which holds the integral over the lane's currently
+    open exposure, from its start to the current time, and zero when the lane
+    has no open exposure. This means that all of the integrals that appear in
+    the calculations are over at most one exposure, so nothing grows with the
+    time between exposures. Since the augmented state isn't stationary, this
+    kernel implements :func:`Quasisep.state_covariance` to give the prior
+    covariance of the augmented state as a function of the open windows. The
+    required integrals of the base transition matrix are computed using the
+    matrix exponential of an augmented design matrix (Van Loan's method), so
+    this works with any base kernel, including sums and products.
+
+    The simplest input coordinates are a tuple ``(t, delta)``, where ``t``
+    gives the exposure midpoints and ``delta`` the exposure lengths. A
+    ``delta`` of zero is an instantaneous measurement, and passing a plain
+    array for the coordinates is equivalent to ``delta = 0``. This is
+    sufficient when the exposures don't overlap:
 
     .. code-block:: python
 
@@ -1112,18 +1119,29 @@ class Integrated(Quasisep):
         # Instantaneous predictions use zero length exposures
         mu = gp.predict(y, (t_test, jnp.zeros_like(t_test)))
 
+    For overlapping exposures, each exposure must be assigned to a lane (for
+    example, by instrument, or using :func:`Integrated.assign_lanes`) and the
+    coordinates should be constructed using :func:`Integrated.coords`, which
+    tracks the open exposure in each lane:
+
+    .. code-block:: python
+
+        lane = quasisep.Integrated.assign_lanes(t, texp)
+        kernel = quasisep.Integrated(base_kernel, num_lanes=lane.max() + 1)
+        order = np.argsort(t + 0.5 * texp)  # sort by the exposure end times
+        X = kernel.coords(t[order], texp[order], lane[order])
+        gp = GaussianProcess(kernel, X, diag=yerr[order] ** 2)
+        mu = gp.predict(y[order], kernel.coords(t_test, jnp.zeros_like(t_test)))
+
     .. note::
 
-        The quasiseparable representation requires that the exposures in the
-        training data do not overlap, and the inputs must be sorted. Pairwise
-        kernel evaluations (``kernel(X1, X2)``) are exact for any exposures,
-        including overlapping ones, and predictions are supported at
-        instantaneous (``delta = 0``) test points anywhere, including within
-        an exposure, or at finite exposure test points that don't overlap the
-        training exposures. Overlapping exposures, like simultaneous
-        observations from multiple instruments, require extra integral states
-        and resets between observations, which is supported by `smolgp
-        <https://github.com/smolgp-dev/smolgp>`_.
+        The inputs must be sorted by the exposure *end* times, ``t + delta /
+        2``, and the exposures within each lane must not overlap or touch.
+        These conditions are not checked at runtime. Pairwise kernel
+        evaluations (``kernel(X1, X2)``) are exact for any exposures.
+        Predictions are supported at instantaneous (``delta = 0``) test points
+        anywhere, or at finite exposure test points that don't overlap any
+        training exposures. Test coordinates should not include lanes.
 
     .. note::
 
@@ -1137,21 +1155,106 @@ class Integrated(Quasisep):
         kernel: The base :class:`Quasisep` kernel describing the instantaneous
             process. Its observation model must not depend on the input
             coordinates.
+        num_lanes: The number of lanes of non-overlapping exposures. Defaults
+            to 1.
     """
 
     kernel: Quasisep
+    num_lanes: int = eqx.field(static=True, default=1)
 
     @staticmethod
-    def _unpack(X: Any) -> tuple[JAXArray, JAXArray]:
+    def assign_lanes(t: Any, delta: Any) -> np.ndarray:
+        """Assign exposures to the minimum number of non-overlapping lanes
+
+        This uses a greedy algorithm on the NumPy arrays of midpoints ``t`` and
+        exposure lengths ``delta``, so it can't be used inside of
+        ``jax.jit``. The number of lanes is ``lane.max() + 1``.
+        """
+        t = np.asarray(t)
+        delta = np.asarray(delta)
+        start = t - 0.5 * delta
+        end = t + 0.5 * delta
+        lane = np.empty(len(t), dtype=int)
+        lane_end: list[float] = []
+        for n in np.argsort(start, kind="stable"):
+            for k, e in enumerate(lane_end):
+                if e < start[n]:
+                    lane[n] = k
+                    lane_end[k] = end[n]
+                    break
+            else:
+                lane[n] = len(lane_end)
+                lane_end.append(end[n])
+        return lane
+
+    def coords(
+        self, t: JAXArray, delta: JAXArray, lane: JAXArray | None = None
+    ) -> tuple[JAXArray, JAXArray, JAXArray, JAXArray]:
+        """Build the input coordinates for this kernel
+
+        Args:
+            t: The exposure midpoints.
+            delta: The exposure lengths.
+            lane (optional): The integer lane for each exposure. This should be
+                provided for training data with overlapping exposures, and
+                omitted for test points.
+
+        Returns:
+            A tuple ``(t, delta, lane, starts)``, where ``starts`` has shape
+            ``(N, num_lanes)`` and gives the start time of the open exposure in
+            each lane at the end of each exposure (or the end time if no
+            exposure is open).
+        """
+        t = jnp.asarray(t)
+        delta = jnp.asarray(delta, dtype=jnp.result_type(t))
+        start = t - 0.5 * delta
+        end = t + 0.5 * delta
+        if lane is None:
+            lane = jnp.zeros(jnp.shape(t), dtype=int)
+            starts = jnp.broadcast_to(start[..., None], t.shape + (self.num_lanes,))
+            return t, delta, lane, starts
+
+        lane = jnp.asarray(lane, dtype=int)
+        cols = []
+        for k in range(self.num_lanes):
+            mask = lane == k
+            order = jnp.argsort(jnp.where(mask, start, jnp.inf))
+            lane_start = jnp.where(mask, start, jnp.inf)[order]
+            lane_end = jnp.where(mask, end, -jnp.inf)[order]
+            j = jnp.searchsorted(lane_start, end, side="right") - 1
+            jj = jnp.clip(j, 0, len(t) - 1)
+            is_open = jnp.logical_and(j >= 0, lane_end[jj] >= end)
+            col = jnp.where(is_open, lane_start[jj], end)
+            # Each exposure is the open exposure in its own lane
+            cols.append(jnp.where(mask, start, col))
+        return t, delta, lane, jnp.stack(cols, axis=-1)
+
+    def _unpack(self, X: Any) -> tuple[JAXArray, JAXArray, JAXArray, JAXArray]:
         if isinstance(X, (tuple, list)):
-            t, delta = X[0], X[1]
-            return jnp.asarray(t), jnp.asarray(delta, dtype=jnp.result_type(t))
-        t = jnp.asarray(X)
-        return t, jnp.zeros_like(t)
+            if len(X) == 4:
+                t, delta, lane, starts = X
+                t = jnp.asarray(t)
+                dtype = jnp.result_type(t)
+                return (
+                    t,
+                    jnp.asarray(delta, dtype=dtype),
+                    jnp.asarray(lane),
+                    jnp.asarray(starts, dtype=dtype),
+                )
+            if len(X) != 2:
+                raise ValueError(
+                    "The coordinates for an Integrated kernel must be an array, "
+                    "a tuple (t, delta), or the output of Integrated.coords"
+                )
+            t, delta = X
+        else:
+            t = X
+            delta = jnp.zeros_like(jnp.asarray(X))
+        return self.coords(t, delta)
 
     def coord_to_sortable(self, X: JAXArray) -> JAXArray:
         """Exposures are ordered by their end times"""
-        t, delta = self._unpack(X)
+        t, delta, _, _ = self._unpack(X)
         return t + 0.5 * delta
 
     def _base(self) -> tuple[JAXArray, JAXArray, JAXArray]:
@@ -1203,80 +1306,152 @@ class Integrated(Quasisep):
         Phi1, _ = self._integrated_phi(delta)
         return jnp.where(delta > 0, Phi1 @ Pinf @ h / _safe(delta), Pinf @ h)
 
+    def _open_windows(self, X: JAXArray) -> tuple[JAXArray, JAXArray, JAXArray]:
+        """The end time, and the start times and lengths of the open windows"""
+        t, delta, _, starts = self._unpack(X)
+        end = t + 0.5 * delta
+        return end, starts, jnp.maximum(end - starts, 0)
+
     def state_covariance(self, X: JAXArray) -> JAXArray:
         """The prior covariance of the augmented state at the end of an exposure"""
-        _, delta = self._unpack(X)
         _, Pinf, h = self._base()
-        Phi1, Phi2 = self._integrated_phi(delta)
-        C = Phi1 @ Pinf @ h
-        V = 2 * h @ Phi2 @ Pinf @ h
-        return jnp.block([[Pinf, C[:, None]], [C[None, :], V[None, None]]])
+        _, _, u = self._open_windows(X)
+        Ph = Pinf @ h
+        Phi1, Phi2 = jax.vmap(self._integrated_phi)(u)
+
+        # The covariance between the base state and each integral state
+        C = Phi1 @ Ph
+
+        # The covariance between the integrals over two windows that both end
+        # now: split the longer window into the overlapping part and an
+        # adjacent earlier part to avoid any cancellations
+        G = Phi2 @ Ph @ h
+        is_j = u[:, None] <= u[None, :]
+        Phi1_short = jnp.where(is_j[:, :, None, None], Phi1[:, None], Phi1[None, :])
+        G_short = jnp.where(is_j, G[:, None], G[None, :])
+        Phi1_diff, _ = jax.vmap(jax.vmap(self._integrated_phi))(
+            jnp.abs(u[:, None] - u[None, :])
+        )
+        V = 2 * G_short + jnp.einsum("i,jkil,jklm,m->jk", h, Phi1_short, Phi1_diff, Ph)
+        return jnp.block([[Pinf, C.T], [C, V]])
 
     def design_matrix(self) -> JAXArray:
         F, _, h = self._base()
         d = F.shape[0]
-        return jnp.block([[F, jnp.zeros((d, 1))], [h[None, :], jnp.zeros((1, 1))]])
+        K = self.num_lanes
+        return jnp.block(
+            [
+                [F, jnp.zeros((d, K))],
+                [jnp.tile(h[None, :], (K, 1)), jnp.zeros((K, K))],
+            ]
+        )
 
     def stationary_covariance(self) -> JAXArray:
-        """The augmented state covariance at the end of a zero length exposure
+        """The augmented state covariance with no open exposures
 
-        The augmented process is not stationary because the integral state is
-        reset at the start of each exposure, so see :func:`state_covariance`
-        for the coordinate-dependent version used in the calculations.
+        The augmented process is not stationary because the integral states
+        are reset, so see :func:`state_covariance` for the coordinate-dependent
+        version used in the calculations.
         """
         return self.state_covariance(jnp.zeros(()))
 
     def observation_model(self, X: JAXArray) -> JAXArray:
-        _, delta = self._unpack(X)
+        _, delta, lane, _ = self._unpack(X)
         _, _, h = self._base()
-        h_inst = jnp.append(h, 0.0)
-        h_int = jnp.zeros_like(h_inst).at[-1].set(1 / _safe(delta))
+        h_inst = jnp.concatenate([h, jnp.zeros(self.num_lanes, dtype=h.dtype)])
+        h_int = jnp.zeros_like(h_inst).at[h.shape[0] + lane].set(1 / _safe(delta))
         return jnp.where(delta > 0, h_int, h_inst)
 
     def transition_matrix(self, X1: JAXArray, X2: JAXArray) -> JAXArray:
-        t1, delta1 = self._unpack(X1)
-        t2, delta2 = self._unpack(X2)
-        end1 = t1 + 0.5 * delta1
-        end2 = t2 + 0.5 * delta2
-        start2 = t2 - 0.5 * delta2
-
-        # Between the end of exposure 1 and the start of exposure 2, the base
-        # state evolves freely; the integral state is then reset and accumulates
-        # over exposure 2. The time differences are clipped at zero to avoid
-        # overflow for invalid (overlapping) inputs.
-        Phi = self._phi(jnp.maximum(end2 - end1, 0))
-        Phi_gap = self._phi(jnp.maximum(start2 - end1, 0))
-        Phi1, _ = self._integrated_phi(delta2)
         _, _, h = self._base()
+        end1, _, _ = self._open_windows(X1)
+        end2, starts2, u2 = self._open_windows(X2)
+
+        # The base state evolves freely. All time differences are clipped at
+        # zero to avoid overflow for invalid inputs.
+        dt = jnp.maximum(end2 - end1, 0)
+        Phi = self._phi(dt)
+
+        # Each lane with an open exposure at X2 either continues integrating
+        # from X1 or starts integrating at its start time; other lanes are zero
+        restart = starts2 > end1
+        is_open = u2 > 0
+        Phi1_u, _ = jax.vmap(self._integrated_phi)(u2)
+        Phi_gap = jax.vmap(self._phi)(jnp.maximum(starts2 - end1, 0))
+        row_restart = jnp.einsum("i,kij,kjl->kl", h, Phi1_u, Phi_gap)
+        row_continue = h @ self._integrated_phi(dt)[0]
+        rows = jnp.where(restart[:, None], row_restart, row_continue[None, :])
+        rows = jnp.where(is_open[:, None], rows, 0)
+        keep = jnp.diag(jnp.logical_and(is_open, ~restart).astype(Phi.dtype))
+
         d = Phi.shape[0]
-        A = jnp.block(
-            [
-                [Phi, jnp.zeros((d, 1))],
-                [(h @ Phi1 @ Phi_gap)[None, :], jnp.zeros((1, 1))],
-            ]
-        )
+        A = jnp.block([[Phi, jnp.zeros((d, self.num_lanes))], [rows, keep]])
         return A.T
+
+    def _window_covariance(
+        self, start: JAXArray, end: JAXArray, t: JAXArray, delta: JAXArray
+    ) -> JAXArray:
+        """The covariance between the integral of f over a window and data
+
+        The window is split into the parts before, during, and after the data
+        exposure, so that only the overlapping part uses the double integral of
+        the kernel, and the arguments are bounded by the exposure lengths.
+        """
+        _, Pinf, h = self._base()
+        Ph = Pinf @ h
+        a = t - 0.5 * delta
+        b = t + 0.5 * delta
+
+        # Before the exposure
+        p = jnp.minimum(end, a)
+        L1 = jnp.maximum(p - start, 0)
+        before = (
+            self._left(delta)
+            @ self._phi(jnp.maximum(a - p, 0))
+            @ self._integrated_phi(L1)[0]
+            @ Ph
+        )
+
+        # During the exposure
+        m1 = jnp.clip(start, a, b)
+        m2 = jnp.clip(end, a, b)
+        taus = jnp.stack([m2 - a, m2 - b, m1 - a, m1 - b])
+        _, G = jax.vmap(self._kernel_integrals)(taus)
+        during = (G[0] - G[1] - G[2] + G[3]) / _safe(delta)
+        during = jnp.where(jnp.logical_and(delta > 0, m2 > m1), during, 0)
+
+        # After the exposure
+        q = jnp.maximum(start, b)
+        L3 = jnp.maximum(end - q, 0)
+        after = (
+            h
+            @ self._integrated_phi(L3)[0]
+            @ self._phi(jnp.maximum(q - b, 0))
+            @ self._right(delta)
+        )
+
+        return before + during + after
 
     def state_observation_covariance(self, X_state: JAXArray, X: JAXArray) -> JAXArray:
         """The covariance between the augmented state at ``X_state`` and data at ``X``
 
         The default implementation would propagate the augmented state forward
         from the end of the exposure ``X``, but that misses the correlation when
-        ``X`` overlaps the exposure ``X_state`` (for example, an instantaneous
-        prediction during an exposure), so we compute the covariance with the
-        integral state explicitly.
+        ``X`` overlaps an open exposure at ``X_state`` (for example, an
+        instantaneous prediction during an exposure), so we compute the
+        covariance with the integral states explicitly.
         """
-        tk, deltak = self._unpack(X_state)
-        t, delta = self._unpack(X)
-        dt = jnp.maximum((tk + 0.5 * deltak) - (t + 0.5 * delta), 0)
+        end, starts, _ = self._open_windows(X_state)
+        t, delta, _, _ = self._unpack(X)
+        dt = jnp.maximum(end - (t + 0.5 * delta), 0)
         cx = self._phi(dt) @ self._right(delta)
-        cz = deltak * self.evaluate(X_state, X)
-        return jnp.append(cx, cz)
+        cz = jax.vmap(lambda s: self._window_covariance(s, end, t, delta))(starts)
+        return jnp.concatenate([cx, cz])
 
     def evaluate(self, X1: JAXArray, X2: JAXArray) -> JAXArray:
         """The exact covariance between two (possibly overlapping) exposures"""
-        t1, delta1 = self._unpack(X1)
-        t2, delta2 = self._unpack(X2)
+        t1, delta1, _, _ = self._unpack(X1)
+        t2, delta2, _, _ = self._unpack(X2)
 
         # Order the exposures by their end times; the kernel is symmetric
         swap = t2 + 0.5 * delta2 < t1 + 0.5 * delta1
@@ -1298,7 +1473,10 @@ class Integrated(Quasisep):
         #   int_a1^b1 int_a2^b2 k(s - s') ds' ds
         #       = G(b1 - a2) - G(b1 - b2) - G(a1 - a2) + G(a1 - b2)
         # and its limits when one of the exposures is instantaneous.
+        # The arguments are zeroed for separated exposures, to keep them bounded
+        # by the exposure lengths and avoid NaN gradients from the unused branch
         taus = jnp.stack([end1 - start2, end1 - end2, start1 - start2, start1 - end2])
+        taus = jnp.where(gap >= 0, 0, taus)
         dG, G = jax.vmap(self._kernel_integrals)(taus)
         both = (G[0] - G[1] - G[2] + G[3]) / _safe(delta1 * delta2)
         only2 = (dG[2] - dG[3]) / _safe(delta2)  # t1 == start1 == end1
@@ -1316,7 +1494,9 @@ class Integrated(Quasisep):
             raise ValueError(
                 "Integrated kernels can only be added to other Integrated kernels"
             )
-        return Integrated(self.kernel + other.kernel)
+        if other.num_lanes != self.num_lanes:
+            raise ValueError("Integrated kernels must have the same number of lanes")
+        return Integrated(self.kernel + other.kernel, num_lanes=self.num_lanes)
 
     def __radd__(self, other: Any) -> Kernel:
         if other == 0:
@@ -1326,7 +1506,7 @@ class Integrated(Quasisep):
     def __mul__(self, other: Kernel | JAXArray) -> Kernel:
         if isinstance(other, Kernel) or jnp.ndim(other) != 0:
             raise ValueError("Integrated kernels can only be multiplied by scalars")
-        return Integrated(other * self.kernel)
+        return Integrated(other * self.kernel, num_lanes=self.num_lanes)
 
     def __rmul__(self, other: Any) -> Kernel:
         return self.__mul__(other)

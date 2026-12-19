@@ -19,7 +19,7 @@ dependencies = ["jax", "equinox"]
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-xdist"]
-comparison = ["george", "celerite"]
+comparison = ["george", "celerite", "smolgp"]
 doctest = ["numpyro"]
 docs = [
     "sphinx-book-theme",

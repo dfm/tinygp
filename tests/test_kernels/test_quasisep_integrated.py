@@ -196,3 +196,168 @@ def test_integrated_algebra(data):
         quasisep.Integrated(k1) + k2
     with pytest.raises(ValueError):
         quasisep.Integrated(k1) * quasisep.Integrated(k2)
+
+
+@pytest.fixture
+def overlapping_data():
+    # Randomly overlapping exposures, including some instantaneous ones
+    random = np.random.default_rng(5)
+    N = 60
+    start = np.sort(random.uniform(0, 40, N))
+    delta = random.exponential(2.0, N)
+    delta[::9] = 0.0
+    t = start + 0.5 * delta
+    order = np.argsort(t + 0.5 * delta)
+    t, delta = t[order], delta[order]
+    y = np.sin(t) + random.normal(0, 0.1, N)
+    return t, delta, y
+
+
+def test_assign_lanes(overlapping_data):
+    t, delta, _ = overlapping_data
+    lane = quasisep.Integrated.assign_lanes(t, delta)
+    start = t - 0.5 * delta
+    end = t + 0.5 * delta
+
+    # Exposures within a lane don't overlap or touch
+    for k in range(lane.max() + 1):
+        m = lane == k
+        order = np.argsort(start[m])
+        assert np.all(start[m][order][1:] > end[m][order][:-1])
+
+    # The greedy assignment uses the minimum number of lanes: the maximum
+    # number of exposures open at any start time
+    depth = max(np.sum(np.logical_and(start <= s, end >= s)) for s in start)
+    assert lane.max() + 1 == depth
+
+
+def test_integrated_overlapping(overlapping_data, kernel):
+    with jax.enable_x64(True):
+        t, delta, y = overlapping_data
+        lane = quasisep.Integrated.assign_lanes(t, delta)
+        assert lane.max() > 1
+        integrated = quasisep.Integrated(kernel, num_lanes=int(lane.max()) + 1)
+        X = integrated.coords(t, delta, lane)
+        K = integrated(X, X)
+        assert_allclose(jnp.diag(K), integrated(X))
+        assert_allclose(integrated.to_symm_qsm(X).to_dense(), K)
+
+        gp = GaussianProcess(integrated, X, diag=0.1, solver=QuasisepSolver)
+        dense = GaussianProcess(integrated, X, diag=0.1, solver=DirectSolver)
+        assert_allclose(gp.log_probability(y), dense.log_probability(y))
+
+        t_test = jnp.linspace(t[0] - 1, t[-1] + 1, 123)
+        X_test = integrated.coords(t_test, jnp.zeros_like(t_test))
+        mu, var = gp.predict(y, X_test, return_var=True)
+        mu0, var0 = dense.predict(y, X_test, return_var=True)
+        assert_allclose(mu, mu0)
+        assert_allclose(var, var0)
+
+
+def test_integrated_overlapping_evaluate(smooth_kernel):
+    # The covariance between overlapping exposures doesn't depend on the lanes
+    with jax.enable_x64(True):
+        t = np.array([0.0, 0.4, 0.5])
+        delta = np.array([1.0, 2.0, 0.0])
+        integrated = quasisep.Integrated(smooth_kernel, num_lanes=3)
+        X = integrated.coords(t, delta, np.arange(3))
+        K = integrated(X, X)
+        for i in range(3):
+            for j in range(3):
+                expected = _quadrature(smooth_kernel, t[i], delta[i], t[j], delta[j])
+                assert_allclose(K[i, j], expected)
+
+
+def test_integrated_long_gaps():
+    # Large gaps between, and long overlapping exposures shouldn't overflow
+    with jax.enable_x64(True):
+        t = np.array([0.0, 1e6, 1e6 + 2, 3e6, 3e6 + 1500.0])
+        delta = np.array([3000.0, 1.0, 5000.0, 0.5, 10.0])
+        order = np.argsort(t + 0.5 * delta)
+        t, delta = t[order], delta[order]
+        lane = quasisep.Integrated.assign_lanes(t, delta)
+        assert lane.max() == 1
+
+        def loss(omega, solver):
+            kernel = quasisep.Integrated(
+                quasisep.SHO(omega=omega, quality=5.0), num_lanes=2
+            )
+            X = kernel.coords(t, delta, lane)
+            gp = GaussianProcess(kernel, X, diag=0.1, solver=solver)
+            return gp.log_probability(jnp.sin(jnp.asarray(t)))
+
+        value, grad = jax.value_and_grad(loss)(1.0, QuasisepSolver)
+        expected, expected_grad = jax.value_and_grad(loss)(1.0, DirectSolver)
+        assert jnp.isfinite(value)
+        assert jnp.isfinite(grad)
+        assert_allclose(value, expected)
+        assert_allclose(grad, expected_grad)
+
+
+@pytest.mark.parametrize("num_insts", [1, 2, 3])
+@pytest.mark.parametrize(
+    "name,params",
+    [
+        ("SHO", {"omega": 0.0195, "quality": 7.63, "sigma": 0.59}),
+        ("SHO", {"omega": 0.05, "quality": 0.3, "sigma": 1.2}),
+        ("Matern52", {"scale": 40.0, "sigma": 1.5}),
+    ],
+)
+def test_integrated_smolgp(num_insts, name, params):
+    # Compare to the Kalman filter implementation in smolgp, with overlapping
+    # exposures from multiple instruments
+    smolgp = pytest.importorskip("smolgp")
+
+    with jax.enable_x64(True):
+        random = np.random.default_rng(42)
+        texps = [30.0, 180.0, 75.0][:num_insts]
+        cadences = [70.0, 210.0, 100.0][:num_insts]
+        ts, deltas, insts = [], [], []
+        for inst, (texp, cadence) in enumerate(zip(texps, cadences)):
+            t = np.arange(cadence, 2000.0, cadence)
+            t += random.uniform(-0.1, 0.1, len(t)) * cadence
+            ts.append(t)
+            deltas.append(np.full_like(t, texp))
+            insts.append(np.full(len(t), inst))
+        t = np.concatenate(ts)
+        delta = np.concatenate(deltas)
+        inst = np.concatenate(insts)
+        order = np.argsort(t + 0.5 * delta)
+        t, delta, inst = t[order], delta[order], inst[order]
+        y = jnp.asarray(random.normal(size=len(t)))
+        yerr = jnp.asarray(random.uniform(0.2, 0.5, len(t)))
+
+        kernel = quasisep.Integrated(
+            getattr(quasisep, name)(**params), num_lanes=num_insts
+        )
+        X = kernel.coords(t, delta, inst)
+        gp = GaussianProcess(kernel, X, diag=yerr**2)
+
+        expected_gp = smolgp.GaussianProcess(
+            getattr(smolgp.kernels.integrated, f"Integrated{name}")(
+                **params, num_insts=num_insts
+            ),
+            (jnp.asarray(t), jnp.asarray(delta), jnp.asarray(inst)),
+            noise=yerr**2,
+        )
+        assert_allclose(gp.log_probability(y), expected_gp.log_probability(y))
+
+        t_test = jnp.linspace(0.0, 2100.0, 250)
+        mu, var = gp.predict(
+            y, kernel.coords(t_test, jnp.zeros_like(t_test)), return_var=True
+        )
+        expected_mu, expected_var = expected_gp.predict(
+            (t_test, jnp.zeros_like(t_test), jnp.zeros(len(t_test), dtype=int)),
+            y=y,
+            return_var=True,
+        )
+        assert_allclose(mu, expected_mu)
+        assert_allclose(var, expected_var, atol=1e-6)
+
+
+def test_integrated_lane_errors():
+    k = quasisep.Matern52(1.5)
+    with pytest.raises(ValueError):
+        quasisep.Integrated(k, num_lanes=2) + quasisep.Integrated(k)
+    with pytest.raises(ValueError):
+        quasisep.Integrated(k)((jnp.zeros(3), jnp.ones(3), jnp.zeros(3, dtype=int)))

@@ -57,7 +57,7 @@ class KalmanSolver(Solver):
         self.X = X
         Pinf = kernel.stationary_covariance()
         self.A = jax.vmap(kernel.transition_matrix)(
-            jax.tree_util.tree_map(lambda y: jnp.append(y[0], y[:-1]), X), X
+            jax.tree_util.tree_map(lambda y: jnp.concatenate([y[:1], y[:-1]]), X), X
         )
         self.H = jax.vmap(kernel.observation_model)(X)
         self.s, self.K = kalman_gains(Pinf, self.A, self.H, noise.diag)
